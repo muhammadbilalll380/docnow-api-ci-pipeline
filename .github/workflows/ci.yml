@@ -1,0 +1,87 @@
+name: CI
+
+on: [push, pull_request]
+
+jobs:
+  unit-tests:
+    name: Unit tests and coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install
+      - name: Run tests with coverage
+        run: npm run test:ci
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage/
+
+  static-analysis:
+    name: Static analysis (ESLint security)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install
+      - name: Run ESLint security plugin (fails on any finding)
+        run: npm run lint
+
+  zap-baseline:
+    name: ZAP baseline scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create JWT secret for the lab
+        run: |
+          mkdir -p secrets
+          openssl rand -hex 32 > secrets/jwt_secret.txt
+
+      - name: Start Docker lab
+        run: docker compose up -d --build
+
+      - name: Wait for health endpoint
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fs http://localhost:3000/health; then
+              echo
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose logs
+          exit 1
+
+      - name: Run ZAP baseline scan
+        run: |
+          mkdir -p zap-out
+          chmod 777 zap-out
+          docker run --rm --network host \
+            -v "$(pwd)/zap-out:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py -t http://localhost:3000 -x zap-report.xml -I
+
+      - name: Upload ZAP report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-report
+          path: zap-out/zap-report.xml
+
+      - name: Fail build on high-severity alerts
+        run: |
+          if grep -q "<riskcode>3</riskcode>" zap-out/zap-report.xml; then
+            echo "High severity ZAP alerts found"
+            exit 1
+          fi
+          echo "No high severity alerts"
+
+      - name: Stop lab
+        if: always()
+        run: docker compose down
